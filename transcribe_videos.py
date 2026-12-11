@@ -10,6 +10,11 @@ retries next run instead of being buried under a failure mark. Only videos
 the CDN reports gone (4xx) are marked permanently; transient errors keep
 their retry window (IG URLs live ~days, and each weekly sync refreshes them).
 
+YouTube (tracker YT) has no downloadable file, so its transcripts come from the
+video's own captions via youtube-transcript-api. GitHub's cloud IPs are often
+blocked by YouTube: that counts as TRANSIENT (retried next run, never marked
+failed). Videos without any captions are marked "(无口播内容)".
+
 Env: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
      WHISPER_MODEL (default small), MAX_AGE_DAYS (14), VIDEO_LIMIT (40),
      TIME_BUDGET_MIN (300)
@@ -58,13 +63,50 @@ def fetch_pending():
     )
 
 
+def fetch_pending_yt():
+    from datetime import date, timedelta
+    cutoff = (date.today() - timedelta(days=MAX_AGE_DAYS)).isoformat()
+    rows = sb(
+        "posts?select=post_id,competitor"
+        "&tracker=eq.YT&transcript=is.null"
+        f"&last_synced=gte.{cutoff}"
+        "&order=viral_score.desc.nullslast"
+    )
+    for r in rows:
+        r["yt"] = True
+    return rows
+
+
+YT_NO_CAPTIONS = ("TranscriptsDisabled", "NoTranscriptFound", "VideoUnavailable",
+                  "VideoUnplayable", "AgeRestricted")
+
+
+def youtube_captions(video_id):
+    """Caption text, or None when the video has none. Raises on a block."""
+    from youtube_transcript_api import YouTubeTranscriptApi
+    try:
+        tl = YouTubeTranscriptApi().list(video_id)
+        try:
+            t = tl.find_transcript(["zh-Hans", "zh-Hant", "zh", "zh-CN", "zh-TW", "en"])
+        except Exception:
+            t = next(iter(tl))
+        text = " ".join(s.text for s in t.fetch()).strip()
+        return text or None
+    except Exception as exc:
+        if type(exc).__name__ in YT_NO_CAPTIONS:
+            return None
+        raise
+
+
 def save_transcript(post_id, text):
     sb(f"posts?post_id=eq.{urllib.parse.quote(post_id)}", method="PATCH",
        data={"transcript": text[:MAX_CHARS]}, prefer="return=minimal")
 
 
 def download(url, path):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    # xhscdn (Xiaohongshu) refuses requests that do not look like they come from the site
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0", "Referer": "https://www.xiaohongshu.com/"})
     with urllib.request.urlopen(req, timeout=120) as resp, open(path, "wb") as f:
         while True:
             chunk = resp.read(1 << 16)
@@ -79,6 +121,10 @@ def main():
         sys.exit(1)
 
     queue = fetch_pending()
+    try:
+        queue += fetch_pending_yt()
+    except Exception as exc:
+        print(f"[YT] skipped ({exc})")
     print(f"{len(queue)} videos pending transcription")
     if not queue:
         return
@@ -86,9 +132,11 @@ def main():
         print(f"capping at {VIDEO_LIMIT} ({len(queue) - VIDEO_LIMIT} left for next run)")
         queue = queue[:VIDEO_LIMIT]
 
-    import whisper
-    print(f"[Init] loading Whisper '{MODEL_NAME}'...")
-    model = whisper.load_model(MODEL_NAME)
+    model = None
+    if any(not q.get("yt") for q in queue):
+        import whisper
+        print(f"[Init] loading Whisper '{MODEL_NAME}'...")
+        model = whisper.load_model(MODEL_NAME)
 
     import time as _time
     started = _time.time()
@@ -102,11 +150,14 @@ def main():
         text = None
         gone = False
         try:
-            with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
-                tmp_path = f.name
-            download(it["video_url"], tmp_path)
-            result = model.transcribe(tmp_path, fp16=False)
-            text = (result.get("text") or "").strip() or "(无口播内容)"
+            if it.get("yt"):
+                text = youtube_captions(it["post_id"]) or "(无口播内容)"
+            else:
+                with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+                    tmp_path = f.name
+                download(it["video_url"], tmp_path)
+                result = model.transcribe(tmp_path, fp16=False)
+                text = (result.get("text") or "").strip() or "(无口播内容)"
         except urllib.error.HTTPError as exc:
             gone = exc.code in (401, 403, 404, 410)
             print(f"  {'GONE' if gone else 'TRANSIENT'}: HTTP {exc.code}")

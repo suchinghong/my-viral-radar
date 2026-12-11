@@ -21,13 +21,15 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
+from handles import normalize_handle
+
 SUPABASE_URL = (os.environ.get("SUPABASE_URL") or "").rstrip("/")
 SUPABASE_ANON_KEY = os.environ.get("SUPABASE_ANON_KEY", "")  # public key, baked into the page
 # Set on GitHub → Settings → Secrets and variables → Actions → Variables.
 # Falls back to sensible defaults so the page still builds before they're set.
 BRAND = os.environ.get("BRAND") or "爆款雷达"
 SYNC_DAY = os.environ.get("SYNC_DAY") or "每周"
-TRACKER_LABEL = {"IG": BRAND + " 竞对"}
+TRACKER_LABEL = {"IG": BRAND + " 竞对", "YT": "YouTube", "XHS": "小红书"}
 STATUSES = ["未处理", "拍摄中", "已处理", "跳过"]
 
 # comment-bait CTA patterns — require an explicit gated keyword:
@@ -64,15 +66,11 @@ def fetch_posts(key):
 
 
 def _handle(name):
-    """Normalise a competitor handle the way sync_content.py does, so the two
-    scripts always agree on what '@Nike' and 'instagram.com/nike/' mean."""
-    n = (name or "").strip()
-    if "instagram.com" in n:
-        parts = [p for p in urllib.parse.urlparse(n).path.split("/") if p]
-        if not parts or parts[0] in ("p", "reel", "reels", "stories", "tv"):
-            return ""
-        n = parts[0]
-    return n.lstrip("@").strip().lower()
+    """Normalise a competitor handle the way sync_content.py does (both use
+    handles.normalize_handle), so '@Nike', 'instagram.com/nike/', a YouTube
+    channel link and a Xiaohongshu profile link all compare equal to what the
+    sync stored."""
+    return normalize_handle(name).lower()
 
 
 def fetch_active_handles(key):
@@ -107,10 +105,24 @@ def normalize(r):
     tr = (r.get("transcript") or "")
     brk = (r.get("ai_breakdown") or "")
     er = r.get("engagement_rate") or 0
+    comp = r.get("competitor") or ""
+    plat = r.get("platform") or ("youtube" if r.get("tracker") == "YT"
+                                 else "xiaohongshu" if r.get("tracker") == "XHS"
+                                 else "instagram")
+    # who = how the account is shown, profile = where its name links to
+    if plat == "instagram":
+        who, profile = "@" + comp, f"https://www.instagram.com/{comp}/"
+    else:
+        who, profile = r.get("author_name") or comp, r.get("author_url") or ""
     return {
         "id": post_id,
         "tracker": TRACKER_LABEL.get(r.get("tracker"), r.get("tracker") or "AI Competitors"),
-        "competitor": r.get("competitor") or "",
+        "competitor": comp,
+        "platform": plat,
+        "who": who,
+        "profile": profile,
+        "views": r.get("views") or 0,
+        "thumb": r.get("thumbnail_url") or "",
         "caption": caption,
         "transcript": tr if tr not in ("(转录失败)", "(视频不可用)", "(无口播内容)") else "",
         "brk": "" if brk.strip() == "(拆解失败)" else brk[:600],
@@ -123,7 +135,7 @@ def normalize(r):
         "er": round(float(er) * 100, 2),
         "followers": r.get("followers") or 0,
         "date": r.get("post_date") or "",
-        "url": r.get("post_url") or f"https://www.instagram.com/p/{post_id}/",
+        "url": r.get("post_url") or (f"https://www.instagram.com/p/{post_id}/" if plat == "instagram" else ""),
         "video": bool(r.get("is_video")) or (r.get("post_type") in ("Video", "Reel")) or bool(r.get("video_url")),
         "ratio": 0,
         "score": float(r.get("viral_score") or 0),
@@ -277,6 +289,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
   .embed { position: relative; width: 100%; aspect-ratio: 4/5; background: var(--embed); }
   .embed iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+  .embed .cover { position: absolute; inset: 0; display: block; background: #000; }
+  .embed .cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .embed .cover .play { position: absolute; right: 10px; bottom: 10px; background: rgba(0,0,0,.6);
+    color: #fff; font-size: 11px; padding: 3px 8px; border-radius: 99px; }
   .embed .ph { position: absolute; inset: 0; display: grid; place-items: center;
     background: linear-gradient(110deg, var(--shim-a) 8%, var(--shim-b) 18%, var(--shim-a) 33%);
     background-size: 200% 100%; animation: shimmer 1.5s linear infinite; }
@@ -396,6 +412,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <symbol id="i-grip" viewBox="0 0 24 24"><circle cx="9" cy="5" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="19" r="1"/></symbol>
   <symbol id="i-pct" viewBox="0 0 24 24"><path d="M19 5 5 19"/><circle cx="6.5" cy="6.5" r="2.5"/><circle cx="17.5" cy="17.5" r="2.5"/></symbol>
   <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></symbol>
 </svg>
 <header>
   <div class="hrow">
@@ -434,7 +451,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <div class="empty" id="empty" style="display:none"><svg class="ic"><use href="#i-search"/></svg>没有符合条件的帖子</div>
   <div class="more" id="moreWrap" style="display:none"><button id="moreBtn">载入更多</button></div>
 </main>
-<footer>数据来源 Supabase · __SYNC_DAY__自动更新 · 状态更改即时同步全团队 · 视频由 Instagram 官方 embed 播放</footer>
+<footer>数据来源 Supabase · __SYNC_DAY__自动更新 · 状态更改即时同步全团队 · 视频由 Instagram / YouTube 官方 embed 播放;小红书显示封面,点击跳转原帖</footer>
 <div id="toast"></div>
 <script id="data" type="application/json">__DATA__</script>
 <script>
@@ -474,13 +491,14 @@ function toast(msg, ok) {
 }
 
 // filters
-const comps = [...new Set(DATA.map(d => d.competitor))].sort();
-comps.forEach(c => { const o = document.createElement('option'); o.value = c; o.textContent = '@'+c; $('fComp').appendChild(o); });
+const compName = {}; DATA.forEach(d => { compName[d.competitor] = d.who; });
+const comps = Object.keys(compName).sort((a, b) => compName[a].localeCompare(compName[b]));
+comps.forEach(c => { const o = document.createElement('option'); o.value = c; o.textContent = compName[c]; $('fComp').appendChild(o); });
 [...new Set(DATA.map(d => d.tracker))].forEach(t => { const o = document.createElement('option'); o.value = t; o.textContent = t; $('fTracker').appendChild(o); });
 
 function matchQ(d) {
   const q = ($('fSearch').value || '').trim().toLowerCase();
-  return !q || (d.caption + ' ' + (d.tags || '') + ' ' + (d.transcript || '') + ' ' + (d.brk || '') + ' ' + d.competitor).toLowerCase().includes(q);
+  return !q || (d.caption + ' ' + (d.tags || '') + ' ' + (d.transcript || '') + ' ' + (d.brk || '') + ' ' + d.who).toLowerCase().includes(q);
 }
 
 function basePool() {
@@ -526,11 +544,23 @@ function renderTabs() {
 const io = new IntersectionObserver(entries => {
   entries.forEach(e => {
     if (e.isIntersecting) {
-      const el = e.target, pid = el.dataset.pid;
-      if (!el.querySelector('iframe')) {
+      const el = e.target, pid = el.dataset.pid, plat = el.dataset.plat;
+      if (plat === 'xiaohongshu') {
+        // Xiaohongshu has no embed: show the cover, click opens the note
+        if (!el.querySelector('.cover') && el.dataset.thumb) {
+          const a = document.createElement('a');
+          a.className = 'cover'; a.href = el.dataset.url; a.target = '_blank'; a.rel = 'noopener';
+          a.innerHTML = '<img loading="lazy" referrerpolicy="no-referrer" alt="">'
+            + (el.dataset.video ? '<span class="play">▶ 视频 · 点击打开</span>' : '<span class="play">点击打开</span>');
+          a.querySelector('img').src = el.dataset.thumb;
+          el.appendChild(a);
+        }
+      } else if (!el.querySelector('iframe')) {
         const f = document.createElement('iframe');
-        f.src = 'https://www.instagram.com/p/' + pid + '/embed/';
-        f.loading = 'lazy'; f.allow = 'autoplay; encrypted-media';
+        f.src = plat === 'youtube'
+          ? 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(pid)
+          : 'https://www.instagram.com/p/' + pid + '/embed/';
+        f.loading = 'lazy'; f.allow = 'autoplay; encrypted-media; picture-in-picture'; f.allowFullscreen = true;
         el.appendChild(f);
       }
       io.unobserve(el);
@@ -548,7 +578,7 @@ async function setStatus(d, val) {
     if (!r.ok) throw new Error('HTTP ' + r.status);
     d.status = val;
     cacheStatus(d.id, val);
-    toast('✓ @' + d.competitor + ' 已移到「' + val + '」', true);
+    toast('✓ ' + d.who + ' 已移到「' + val + '」', true);
   } catch (e) {
     toast('更新失败: ' + e.message + (String(e.message).includes('401') || String(e.message).includes('403') ? ' — 密钥无效?' : ''), false);
   }
@@ -578,11 +608,11 @@ function card(d, idx) {
   const hook = lines[0] || '';
   const tr = (d.transcript && d.transcript !== '(转录失败)' && d.transcript !== '(无口播内容)') ? d.transcript : '';
   el.innerHTML = `
-    <div class="embed" data-pid="${d.id}"><div class="ph"><svg class="ic"><use href="#i-${typeIcon}"/></svg></div></div>
+    <div class="embed" data-pid="${esc(d.id)}" data-plat="${d.platform}" data-thumb="${esc(d.thumb)}" data-url="${esc(d.url)}" data-video="${d.video ? 1 : ''}"><div class="ph"><svg class="ic"><use href="#i-${typeIcon}"/></svg></div></div>
     <div class="meta">
       <div class="row1">
         <span class="handle" title="拖到上方 tab 即可归类">${I('grip')}</span>
-        <a class="who" href="https://www.instagram.com/${d.competitor}/" target="_blank">@${d.competitor}</a>
+        <a class="who" href="${esc(d.profile)}" target="_blank" rel="noopener">${esc(d.who)}</a>
         <span class="badge">${d.type || '-'}</span>
         ${days !== null && days <= 7 ? '<span class="badge bnew">' + I('star') + '新帖</span>' : ''}
         ${horse ? '<span class="badge bhorse">' + I('zap') + '黑马</span>' : ''}
@@ -595,7 +625,8 @@ function card(d, idx) {
         <span class="num er" title="Engagement Rate">${I('pct')}<b>${d.er}%</b></span>
         <span class="num" title="Likes">${I('heart')}<b>${d.likes > 0 ? fmt(d.likes) : '隐藏'}</b></span>
         <span class="num" title="Comments">${I('msg')}<b>${fmt(d.comments)}</b></span>
-        <span class="num" title="Followers">${I('users')}<b>${fmt(d.followers)}</b></span>
+        ${d.views > 0 ? '<span class="num" title="Views 播放/浏览">' + I('eye') + '<b>' + fmt(d.views) + '</b></span>' : ''}
+        <span class="num" title="Followers / Subscribers">${I('users')}<b>${fmt(d.followers)}</b></span>
       </div>
       <div class="cap" onclick="this.classList.toggle('open')"></div>
       ${d.brk ? '<div class="ai" onclick="this.classList.toggle(&quot;open&quot;)"></div>' : ''}
@@ -605,7 +636,7 @@ function card(d, idx) {
         ${tr ? '<button class="abtn mic" title="复制视频口播逐字稿">' + I('mic') + '口播</button>' : ''}
         ${d.my ? '<button class="abtn minec" title="复制我的改写口播稿(可直接拍)">' + I('mic') + '我的稿</button>' : ''}
         <button class="abtn brief" title="复制拍摄 Brief(数据+Hook+AI拆解+我的稿+口播稿+文案)">${I('clip')}Brief</button>
-        <a class="abtn" href="${d.url}" target="_blank" title="打开 Instagram 原帖">${I('ext')}</a></div>
+        <a class="abtn" href="${d.url}" target="_blank" title="打开原帖">${I('ext')}</a></div>
     </div>`;
   const capEl = el.querySelector('.cap');
   const restTxt = lines.slice(1).join('\\n');
@@ -628,7 +659,7 @@ function card(d, idx) {
     navigator.clipboard.writeText(d.my).then(() => toast('✓ 我的改写稿已复制', true));
   el.querySelector('.brief').onclick = () => {
     const NL = String.fromCharCode(10);
-    const parts = ['🎬 爆款参考 @' + d.competitor + ((d.x || 0) >= 2 ? '(自家平均 ×' + d.x + ')' : ''),
+    const parts = ['🎬 爆款参考 ' + d.who + ((d.x || 0) >= 2 ? '(自家平均 ×' + d.x + ')' : ''),
       '📊 🔥' + d.score + ' | ER ' + d.er + '% | ❤️ ' + (d.likes > 0 ? fmt(d.likes) : '隐藏') +
       ' | 💬 ' + fmt(d.comments) + ' | 👥 ' + fmt(d.followers) + (ago ? ' | ' + ago : ''),
       '🔗 ' + d.url, '✍️ Hook: ' + hook];
@@ -1004,8 +1035,8 @@ TEAM_TEMPLATE = """<!DOCTYPE html>
       <h3><svg class="ic"><use href="#i-user"/></svg>SOP-05 · 竞对名单管理(发现好账号就加进来)</h3>
       <ol>
         <li>打开 Supabase「<b>competitors</b>」表,加一行</li>
-        <li><b>Username</b>:贴账号名或 IG <b>主页</b>链接都行(带 ?igsh= 参数没关系;不要贴帖子链接)</li>
-        <li><b>Tracker</b>:选 IG Competitors 或 AI Competitors</li>
+        <li><b>Username</b>:贴账号名或<b>主页</b>链接都行,不要贴帖子/视频链接。IG 贴账号名;YouTube 贴 @频道名 或 UC 开头的频道 ID;小红书贴博主主页链接或 24 位用户 ID</li>
+        <li><b>Tracker</b>:Instagram 填 IG(或 AI),YouTube 填 <b>YT</b>,小红书填 <b>XHS</b></li>
         <li><b>Active</b>:打勾✅ — <b>没勾不会抓</b></li>
         <li>每周一自动生效;停止追踪 = 取消勾,不用删行</li>
       </ol>
@@ -1135,7 +1166,7 @@ async function setStatus(d, val) {
     if (!r.ok) throw new Error('HTTP ' + r.status);
     d.status = val;
     cacheStatus(d.id, val);
-    toast('✓ @' + d.competitor + ' → ' + val, true);
+    toast('✓ ' + d.who + ' → ' + val, true);
   } catch (e) {
     toast('失败: ' + e.message, false);
   }
@@ -1160,7 +1191,7 @@ function renderWork() {
   if (!shoot.length) sl.innerHTML = '<div class="none">队列是空的 — Marketer 去爆款雷达挑几条拖进「拍摄中」</div>';
   shoot.forEach(d => {
     const r = document.createElement('div'); r.className = 'row';
-    r.innerHTML = '<a class="who2" href="https://www.instagram.com/' + d.competitor + '/" target="_blank">@' + esc(d.competitor) + '</a>'
+    r.innerHTML = '<a class="who2" href="' + esc(d.profile) + '" target="_blank" rel="noopener">' + esc(d.who) + '</a>'
       + ((d.x || 0) >= 2 ? '<span class="xb">×' + d.x + '</span>' : '')
       + '<span class="hookline">' + esc(firstLine(d.caption)) + '</span>'
       + '<a class="pill" href="' + d.url + '" target="_blank">' + I('ext') + '原帖</a>'
@@ -1178,7 +1209,7 @@ function renderWork() {
   picks.forEach(d => {
     const r = document.createElement('div'); r.className = 'row';
     r.innerHTML = '<span class="xb">×' + d.x + '</span>'
-      + '<a class="who2" href="https://www.instagram.com/' + d.competitor + '/" target="_blank">@' + esc(d.competitor) + '</a>'
+      + '<a class="who2" href="' + esc(d.profile) + '" target="_blank" rel="noopener">' + esc(d.who) + '</a>'
       + '<span class="hookline">' + esc(firstLine(d.caption))
       + '<small>🔥' + d.score + ' · ER ' + d.er + '% · 💬' + fmt(d.comments) + '</small></span>'
       + '<a class="pill" href="' + d.url + '" target="_blank">' + I('ext') + '原帖</a>'

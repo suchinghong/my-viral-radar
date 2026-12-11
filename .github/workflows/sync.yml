@@ -9,15 +9,21 @@ on:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false          # 一个平台挂了不拖累其他平台
+      matrix:
+        tracker: [IG, YT, XHS]  # 该平台在 competitors 表里没有 active 账号 = 秒结束,不花钱
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Sync competitors
+      - name: Sync competitors (${{ matrix.tracker }})
         env:
-          TRACKER: IG
+          TRACKER: ${{ matrix.tracker }}
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+          XHS_RESULTS_LIMIT: ${{ vars.XHS_RESULTS_LIMIT }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: python sync_content.py

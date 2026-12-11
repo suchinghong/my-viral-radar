@@ -69,6 +69,12 @@ create unique index if not exists competitors_username_uniq
 -- 老版本升级:补上「我的稿」这一列(新装的已经有了,重跑没副作用)
 alter table posts add column if not exists my_script text;
 
+-- 多平台:YouTube / 小红书 用到的额外列(Instagram 不用,留空即可;新装/老装都能安全重跑)
+alter table posts add column if not exists views       bigint;   -- 播放/浏览量
+alter table posts add column if not exists platform    text;    -- instagram / youtube / xiaohongshu
+alter table posts add column if not exists author_name text;    -- 频道名 / 博主昵称(显示用)
+alter table posts add column if not exists author_url  text;    -- 频道 / 博主主页链接
+
 -- status 白名单:公开 key 能改这一列,不锁死的话任何人可以往里塞任意长文本
 update posts set status = '未处理'
  where status is null or status not in ('未处理', '拍摄中', '已处理', '跳过');

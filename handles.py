@@ -45,7 +45,7 @@ def normalize_handle(name):
     elif "xhslink.com" in low:
         return n  # share link: kept as-is, the scraper resolves it
 
-    elif "xiaohongshu.com" in low:
+    elif "xiaohongshu.com" in low or "rednote.com" in low:  # rednote.com = international site
         parts = _path_parts(n)
         if "profile" in parts and parts.index("profile") + 1 < len(parts):
             n = parts[parts.index("profile") + 1]
